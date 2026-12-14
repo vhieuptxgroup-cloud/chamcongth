@@ -1,5 +1,5 @@
 // Service worker: chạy offline. index.html luôn ưu tiên bản mới từ mạng, lỗi mạng thì dùng bản đã lưu.
-const CACHE = 'ptx-cham-cong-v1';
+const CACHE = 'ptx-cham-cong-v2';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
@@ -8,6 +8,7 @@ self.addEventListener('activate', e => {
 });
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
+  if (new URL(e.request.url).origin !== self.location.origin) return;   // không can thiệp Microsoft Graph / đăng nhập
   e.respondWith(
     fetch(e.request).then(r => { const copy = r.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); return r; })
       .catch(() => caches.match(e.request).then(m => m || caches.match('./index.html')))

@@ -406,6 +406,7 @@ html[data-theme="dark"] #khungNgayPhepNhanVien b{color:#fff;}
       👑 Admin: <b>admin / admin123</b><br>
       👤 Nhân viên: <b>mã NV / 123456</b>
     </div>
+    <div style="margin-top:12px;text-align:center;font-size:13px;"><div id="syncLoginLine" style="margin-bottom:6px;"></div><button type="button" class="btn-ghost" style="width:auto;padding:8px 14px;font-size:12.5px;background:#f1f5f9;color:#475569;border:1px solid var(--border-color);" onclick="PTXSync.openConnect()">☁️ Kết nối OneDrive (đồng bộ dữ liệu)</button></div>
   </div>
 
   <div id="appContainer">
@@ -438,6 +439,7 @@ html[data-theme="dark"] #khungNgayPhepNhanVien b{color:#fff;}
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;">
         <button class="theme-toggle-btn" onclick="Theme.toggle()" title="Chế độ tối"><span class="theme-toggle-icon">🌙</span></button>
         <div id="userInfoBadge" class="user-info-text"></div>
+        <span id="syncChip" style="font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;" onclick="PTXSync.syncNow()" title="Bấm để đồng bộ ngay"></span>
         <button class="btn-logout-top" onclick="Auth.logout()">🔒 Đăng xuất</button>
       </div>
     </div>
@@ -717,6 +719,12 @@ html[data-theme="dark"] #khungNgayPhepNhanVien b{color:#fff;}
             <label>🎌 Thêm ngày lễ (Tết, Giỗ Tổ, nghỉ bù...):</label>
             <div style="display:flex;gap:6px;"><input type="date" id="txtNgayLe" style="margin:0;"><button class="btn-primary" style="width:auto;padding:0 16px;" onclick="Holiday.add()">➕ Thêm</button></div>
             <div id="dsNgayLeList" class="pb-list-container" style="margin-top:10px;flex-wrap:wrap;white-space:normal;"></div>
+          </div>
+
+          <div class="settings-card" style="grid-column:1/-1;">
+            <h4>☁️ Đồng bộ OneDrive</h4>
+            <div class="settings-note">Các máy cùng kết nối một thư mục OneDrive sẽ tự cập nhật dữ liệu cho nhau (khoảng 20 giây/lần): chấm công, nhân sự, công trình, công việc, cài đặt. Cần có mạng; khi mất mạng app vẫn chạy và tự đồng bộ lại khi có mạng. Nhân viên chỉ dùng trên máy tính.</div>
+            <div id="syncPanel"></div>
           </div>
 
           <div class="settings-card" style="grid-column:1/-1;">
@@ -1435,6 +1443,7 @@ const Auth = {
     if (!Password.verify(p, sp)) { _fail(); return Toast.error('❌ Mật khẩu không đúng!'); }
     localStorage.removeItem(_lk);
     if (Password.needsUpgrade(sp)) { nv.password = Password.hash(p); try { await DB.saveEmployee?.(nv); } catch (e) {} }
+    if (PTXSync.isMobile()) return Toast.error('📵 Nhân viên chỉ được chấm công trên máy tính. Vui lòng dùng máy tính của công ty.');
     State.currentUser = { maNV: nv.maNV, hoTen: nv.hoTen, vaiTro: 'user' };
     sessionStorage.setItem('currentUser', JSON.stringify(State.currentUser));
     document.getElementById('loginPassword').value = '';
@@ -2689,6 +2698,7 @@ const App = {
     Auto.load();
     Dept.render();
     Theme.init();
+    PTXSync.init();
     const s = sessionStorage.getItem('currentUser');
     if (s) {
       try {
@@ -2696,7 +2706,7 @@ const App = {
         if (cu.vaiTro === 'admin') { State.currentUser = { maNV: 'ADMIN', hoTen: 'Quản trị viên', vaiTro: 'admin' }; }
         else {
           const nv = State.dsNhanVien.find(x => x.maNV === cu.maNV);
-          if (!nv || nv.trangThaiLamViec === 'Đã nghỉ việc') throw new Error('invalid session');
+          if (!nv || nv.trangThaiLamViec === 'Đã nghỉ việc' || PTXSync.isMobile()) throw new Error('invalid session');
           State.currentUser = { maNV: nv.maNV, hoTen: nv.hoTen, vaiTro: 'user' };
         }
         this.activate();
@@ -2778,7 +2788,7 @@ const App = {
     else if (id === 'pageNhanSu') { document.getElementById('tabBtnNhanSu').classList.add('active'); Employee.renderList(); }
     else if (id === 'pageTask') { document.getElementById('tabBtnTask').classList.add('active'); TaskApp.load(); }
     else if (id === 'pageCongTrinh') { document.getElementById('tabBtnCongTrinh').classList.add('active'); Projects.load(); }
-    else if (id === 'pageCaiDat') { document.getElementById('tabBtnCaiDat').classList.add('active'); Config.load(); Auto.load(); DB.updateStorageUI(); }
+    else if (id === 'pageCaiDat') { document.getElementById('tabBtnCaiDat').classList.add('active'); Config.load(); Auto.load(); DB.updateStorageUI(); PTXSync.paint(); }
     localStorage.setItem('activeTab', id);
   },
   render() { if (!State.currentUser) return; Report.render(); Attendance.updateButtonStates(); },
@@ -3036,6 +3046,526 @@ const LiveClock = {
   start() { this.tick(); setInterval(() => this.tick(), 1000); }
 };
 window.addEventListener('DOMContentLoaded', () => LiveClock.start());
+/* ===== ĐỒNG BỘ ONEDRIVE ===== */
+/* ===== PTX · Đồng bộ OneDrive (Microsoft Graph) =====
+ * Mỗi "bucket" là 1 file JSON trong thư mục OneDrive (employees, config, departments, projects, engineers, teams,
+ * tasks, records/YYYY-MM). Trong file: { id: doc | {_del:true,_u} }. Gộp 3 chiều theo từng bản ghi
+ * (local ↔ lần đồng bộ trước ↔ OneDrive), bản mới hơn (_u) thắng khi cùng sửa một bản ghi.
+ */
+(function (root) {
+'use strict';
+
+/* ---------- tiện ích ---------- */
+function stable(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v === undefined ? null : v);
+  if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
+  return '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
+}
+function hash(v) { // cyrb53
+  const s = stable(v);
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36) + '.' + s.length.toString(36);
+}
+function strip(d) { const o = {}; for (const k in d) if (k !== '_u' && k !== '_del') o[k] = d[k]; return o; }
+const TOMB_DAYS = 90;
+
+/* ---------- Bộ máy gộp ---------- */
+function createEngine(o) {
+  const { remote, adapter, kv } = o;
+  const now = o.now || (() => new Date().toISOString());
+  const log = o.log || (() => {});
+
+  async function cycle(opts) {
+    opts = opts || {};
+    const snap = await adapter.snapshot();
+    const list = await remote.list();
+    const idx = (await kv.get('base-names')) || [];
+    const names = new Set([...Object.keys(snap), ...Object.keys(list), ...idx]);
+    const rep = { pushed: 0, pulled: 0, removed: 0, conflicts: 0, buckets: 0, applied: new Set(), blocked: [] };
+    for (const name of names) {
+      try { await syncBucket(name, snap[name] || {}, list[name], rep, opts); }
+      catch (e) {
+        if (e && e.massDelete) { rep.blocked.push(e.message); continue; }
+        throw e;
+      }
+    }
+    await kv.set('base-names', [...names].sort());
+    return rep;
+  }
+
+  async function syncBucket(name, L, rinfo, rep, opts) {
+    const B = (await kv.get('base:' + name)) || { map: {}, etag: null, init: false };
+    const lh = {};
+    for (const id in L) lh[id] = hash(L[id]);
+    let localDiff = false;
+    for (const id in lh) { const b = B.map[id]; if (!b || b.h !== lh[id]) { localDiff = true; break; } }
+    if (!localDiff) for (const id in B.map) { if (B.map[id].h !== null && !(id in L)) { localDiff = true; break; } }
+    if (B.init && rinfo && rinfo.etag === B.etag && !localDiff) return;
+    if (B.init && !rinfo && !localDiff && Object.values(B.map).every(e => e.h === null)) return;
+
+    const pend = (await kv.get('pend:' + name)) || {};
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const rem = await remote.get(name);              // {map, etag} | null
+      const R = rem ? rem.map : {};
+      const result = {};
+      const up = {}, rm = [];
+      let needPush = !rem && false, conflicts = 0, nLocalDel = 0, nLive = 0;
+      const ids = new Set([...Object.keys(L), ...Object.keys(R), ...Object.keys(B.map)]);
+      for (const id of ids) { if (B.map[id] && B.map[id].h !== null) nLive++; }
+      const stamp = now();
+      for (const id of ids) {
+        const l = L[id], r = R[id], b = B.map[id];
+        const lHash = l !== undefined ? lh[id] : null;
+        const bHash = b ? b.h : null;
+        const rLive = r !== undefined && !r._del;
+        const rHash = rLive ? hash(strip(r)) : null;
+        const lChanged = lHash !== bHash;
+        const rChanged = rHash !== bHash;
+        if (!lChanged && !rChanged) { if (r !== undefined) result[id] = r; continue; }
+        const takeLocal = () => {
+          const u = pend[id] || stamp; pend[id] = u;
+          if (l !== undefined) result[id] = Object.assign({}, l, { _u: u });
+          else { result[id] = { _del: true, _u: u }; nLocalDel++; }
+        };
+        const takeRemote = () => {
+          if (r === undefined) { return; }
+          result[id] = r;
+          if (r._del) { if (l !== undefined) rm.push(id); }
+          else up[id] = strip(r);
+        };
+        if (lChanged && !rChanged) { takeLocal(); continue; }
+        if (!lChanged && rChanged) { takeRemote(); if (r === undefined && l !== undefined) { rm.push(id); } continue; }
+        // cả hai cùng đổi
+        if (lHash === rHash) { if (r !== undefined) result[id] = r; continue; }   // cùng nội dung
+        conflicts++;
+        if (!B.init) { takeRemote(); continue; }                                  // lần đầu: bản trên OneDrive thắng
+        const lu = pend[id] || stamp, ru = (r && r._u) || '';
+        if (lu > ru) takeLocal(); else takeRemote();
+      }
+      // dọn bia mộ cũ
+      const cut = new Date(Date.now() - TOMB_DAYS * 864e5).toISOString();
+      for (const id in result) if (result[id]._del && String(result[id]._u) < cut) delete result[id];
+
+      // phòng xóa nhầm hàng loạt
+      if (!opts.allowMass && B.init && nLocalDel > Math.max(20, nLive * 0.5)) {
+        const e = new Error('Phát hiện xóa hàng loạt ở "' + name + '" (' + nLocalDel + '/' + nLive + ' bản ghi). Chưa đồng bộ mục này.');
+        e.massDelete = true; throw e;
+      }
+      // có gì cần đẩy lên?
+      for (const id in result) {
+        if (stable(result[id]) !== stable(R[id] === undefined ? null : R[id])) { needPush = true; break; }
+      }
+      if (!needPush) for (const id in R) if (!(id in result)) { needPush = true; break; }
+      let newEtag = rem ? rem.etag : null;
+      if (needPush && (Object.keys(result).length || rem)) {
+        try { newEtag = await remote.put(name, result, rem ? rem.etag : null); }
+        catch (e) { if (e && (e.status === 412 || e.status === 409) && attempt < 3) { log('xung đột ghi ' + name + ', thử lại'); continue; } throw e; }
+        rep.pushed += Object.keys(result).filter(id => stable(result[id]) !== stable(R[id] === undefined ? null : R[id])).length;
+      }
+      const nUp = Object.keys(up).length;
+      if (nUp || rm.length) { await adapter.apply(name, up, rm); rep.applied.add(name); rep.pulled += nUp; rep.removed += rm.length; }
+      const map = {};
+      for (const id in result) map[id] = { h: result[id]._del ? null : hash(strip(result[id])), u: result[id]._u };
+      await kv.set('base:' + name, { map, etag: newEtag, init: true });
+      await kv.set('pend:' + name, {});
+      rep.conflicts += conflicts; rep.buckets++;
+      return;
+    }
+  }
+  return { cycle, syncBucket };
+}
+
+/* ---------- Graph: đọc/ghi file trong thư mục OneDrive ---------- */
+const GRAPH = 'https://graph.microsoft.com/v1.0';
+function enc(path) { return path.split('/').map(encodeURIComponent).join('/'); }
+
+function createGraphRemote(o) { // o: {fetch, token(), driveId, itemId}
+  const f = o.fetch;
+  const base = () => GRAPH + '/drives/' + o.driveId + '/items/' + o.itemId;
+  async function call(url, init) {
+    const tok = await o.token();
+    const h = Object.assign({ Authorization: 'Bearer ' + tok }, (init && init.headers) || {});
+    const res = await f(url, Object.assign({}, init, { headers: h }));
+    if (res.status === 401) { const e = new Error('Hết phiên đăng nhập Microsoft'); e.needLogin = true; e.status = 401; throw e; }
+    return res;
+  }
+  async function fail(res, what) {
+    let msg = ''; try { const j = await res.json(); msg = (j.error && (j.error.message || j.error.code)) || ''; } catch (e) {}
+    const e = new Error(what + ' (' + res.status + ')' + (msg ? ': ' + msg : '')); e.status = res.status;
+    const ra = res.headers && res.headers.get && res.headers.get('Retry-After'); if (ra) e.retryAfter = +ra;
+    return e;
+  }
+  async function children(itemUrl) {
+    const out = []; let url = itemUrl + '/children?$select=id,name,eTag,folder&$top=500';
+    while (url) {
+      const res = await call(url);
+      if (!res.ok) throw await fail(res, 'Không đọc được danh sách OneDrive');
+      const j = await res.json(); out.push(...(j.value || [])); url = j['@odata.nextLink'] || null;
+    }
+    return out;
+  }
+  return {
+    async list() {
+      const out = {};
+      const top = await children(base());
+      for (const it of top) {
+        if (it.folder && it.name === 'records') {
+          for (const c of await children(GRAPH + '/drives/' + o.driveId + '/items/' + it.id))
+            if (/\.json$/.test(c.name)) out['records/' + c.name.replace(/\.json$/, '')] = { etag: c.eTag };
+        } else if (!it.folder && /\.json$/.test(it.name)) out[it.name.replace(/\.json$/, '')] = { etag: it.eTag };
+      }
+      return out;
+    },
+    async get(name) {
+      const meta = await call(base() + ':/' + enc(name) + '.json?$select=id,eTag');
+      if (meta.status === 404) return null;
+      if (!meta.ok) throw await fail(meta, 'Không đọc được ' + name);
+      const m = await meta.json();
+      const res = await call(base() + ':/' + enc(name) + '.json:/content');
+      if (res.status === 404) return null;
+      if (!res.ok) throw await fail(res, 'Không tải được ' + name);
+      let map = {}; try { map = JSON.parse(await res.text() || '{}'); } catch (e) { map = {}; }
+      return { map, etag: m.eTag };
+    },
+    async put(name, map, etag) {
+      const body = JSON.stringify(map);
+      const path = base() + ':/' + enc(name) + '.json';
+      if (body.length > 3.5 * 1024 * 1024) {
+        const s = await call(path + ':/createUploadSession', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }) });
+        if (!s.ok) throw await fail(s, 'Không tạo được phiên tải lên');
+        const { uploadUrl } = await s.json();
+        const bytes = new TextEncoder().encode(body); const CH = 320 * 1024 * 10; let last = null;
+        for (let p = 0; p < bytes.length; p += CH) {
+          const part = bytes.slice(p, Math.min(p + CH, bytes.length));
+          const r = await f(uploadUrl, { method: 'PUT', headers: { 'Content-Range': 'bytes ' + p + '-' + (p + part.length - 1) + '/' + bytes.length }, body: part });
+          if (!r.ok && r.status !== 202) throw await fail(r, 'Lỗi tải lên ' + name);
+          if (r.status !== 202) last = await r.json();
+        }
+        return last && last.eTag;
+      }
+      const headers = { 'Content-Type': 'application/json' };
+      let url = path + ':/content';
+      if (etag) headers['If-Match'] = etag; else url += '?@microsoft.graph.conflictBehavior=fail';
+      const res = await call(url, { method: 'PUT', headers, body });
+      if (!res.ok) throw await fail(res, 'Không ghi được ' + name);
+      return (await res.json()).eTag;
+    }
+  };
+}
+
+const api = { stable, hash, strip, createEngine, createGraphRemote, GRAPH };
+if (typeof module !== 'undefined' && module.exports) module.exports = api;
+root.PTXSyncCore = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+/* ===== PTX · Đồng bộ OneDrive: đăng nhập Microsoft, nối vào dữ liệu app, giao diện ===== */
+const PTXSync = (function () {
+'use strict';
+const Core = window.PTXSyncCore;
+const CFG_KEY = 'ptx_sync_cfg', TOK_KEY = 'ptx_sync_tok', PKCE_KEY = 'ptx_sync_pkce', LAST_KEY = 'ptx_sync_last';
+const SCOPE = 'Files.ReadWrite.All User.Read offline_access';
+const FOLDER = 'PTX-ChamCong';
+const SKIP_CFG = ['backupHtmlBeforeUpdate', 'backupHtmlTime', 'pendingUpdate', 'pendingUpdateName', 'theme', 'caVersion'];
+const S = { cfg: null, busy: false, timer: null, kickT: null, last: null, err: '', blocked: [], allowMass: false, engine: null };
+
+const ls = {
+  get(k) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  del(k) { try { localStorage.removeItem(k); } catch (e) {} }
+};
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const rnd = n => b64u(crypto.getRandomValues(new Uint8Array(n)));
+
+/* ---------- kv lưu mốc đồng bộ (IndexedDB riêng) ---------- */
+const KV = {
+  _db: null,
+  open() { return this._db || (this._db = new Promise((res, rej) => {
+    const r = indexedDB.open('PTX_Sync_DB', 1);
+    r.onupgradeneeded = e => e.target.result.createObjectStore('kv');
+    r.onsuccess = e => res(e.target.result); r.onerror = () => rej(r.error);
+  })); },
+  async get(k) { const d = await this.open(); return new Promise((res, rej) => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result === undefined ? null : q.result); q.onerror = () => rej(q.error); }); },
+  async set(k, v) { const d = await this.open(); return new Promise((res, rej) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); },
+  async clear() { const d = await this.open(); return new Promise((res, rej) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').clear(); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+};
+
+/* ---------- Đăng nhập Microsoft (OAuth code + PKCE, không cần thư viện) ---------- */
+const Auth = {
+  redirectUri() { return (location.origin + location.pathname).replace(/index\.html$/, ''); },
+  authority() { return 'https://login.microsoftonline.com/' + ((S.cfg && S.cfg.tenant) || 'common') + '/oauth2/v2.0'; },
+  async start() {
+    const verifier = rnd(48), state = rnd(16);
+    const ch = b64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+    ls.set(PKCE_KEY, { verifier, state, t: Date.now() });
+    const q = new URLSearchParams({ client_id: S.cfg.clientId, response_type: 'code', redirect_uri: this.redirectUri(), response_mode: 'query',
+      scope: SCOPE, state, code_challenge: ch, code_challenge_method: 'S256', prompt: 'select_account' });
+    location.assign(this.authority() + '/authorize?' + q);
+  },
+  async finish() {
+    const p = new URLSearchParams(location.search);
+    if (!p.get('code') && !p.get('error')) return null;
+    const pk = ls.get(PKCE_KEY);
+    const clean = () => history.replaceState(null, '', this.redirectUri() + location.hash);
+    if (p.get('error')) { const m = p.get('error_description') || p.get('error'); clean(); ls.del(PKCE_KEY); throw new Error('Đăng nhập Microsoft thất bại: ' + m); }
+    if (!pk || pk.state !== p.get('state') || !S.cfg) { return null; }          // không phải của app này
+    const code = p.get('code'); clean(); ls.del(PKCE_KEY);
+    await this.token_request({ grant_type: 'authorization_code', code, redirect_uri: this.redirectUri(), code_verifier: pk.verifier });
+    return true;
+  },
+  async token_request(params) {
+    const body = new URLSearchParams(Object.assign({ client_id: S.cfg.clientId, scope: SCOPE }, params));
+    const res = await fetch(this.authority() + '/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) { const e = new Error(j.error_description || j.error || 'Lỗi token'); e.needLogin = true; throw e; }
+    ls.set(TOK_KEY, { access: j.access_token, refresh: j.refresh_token || (ls.get(TOK_KEY) || {}).refresh, exp: Date.now() + (j.expires_in - 60) * 1000 });
+  },
+  async token() {
+    const t = ls.get(TOK_KEY);
+    if (!t) { const e = new Error('Chưa đăng nhập Microsoft'); e.needLogin = true; throw e; }
+    if (t.exp > Date.now()) return t.access;
+    if (!t.refresh) { const e = new Error('Hết phiên đăng nhập Microsoft'); e.needLogin = true; throw e; }
+    await this.token_request({ grant_type: 'refresh_token', refresh_token: t.refresh });
+    return ls.get(TOK_KEY).access;
+  },
+  signedIn() { return !!ls.get(TOK_KEY); }
+};
+
+/* ---------- Mã kết nối (chia sẻ cho máy khác) ---------- */
+function makeCode(c) { return btoa(unescape(encodeURIComponent(JSON.stringify({ v: 1, c: c.clientId, t: c.tenant || 'common', d: c.driveId, i: c.itemId })))); }
+function parseInput(s) {
+  s = (s || '').trim();
+  if (!s) throw new Error('Chưa nhập gì');
+  if (/^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s)) return { clientId: s.toLowerCase(), tenant: 'common' };
+  try {
+    const j = JSON.parse(decodeURIComponent(escape(atob(s))));
+    if (j.c && j.d && j.i) return { clientId: j.c, tenant: j.t || 'common', driveId: j.d, itemId: j.i };
+  } catch (e) {}
+  throw new Error('Không nhận ra. Dán Client ID (dạng xxxxxxxx-xxxx-...) hoặc Mã kết nối do admin cung cấp.');
+}
+
+/* ---------- Nối vào dữ liệu của app ---------- */
+const monthOf = r => { const d = new Date(r.thoiGian); return isNaN(d) ? 'khac' : d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); };
+const Adapter = {
+  async snapshot() {
+    const snap = { employees: {}, config: {}, departments: {}, projects: {}, engineers: {}, teams: {}, tasks: {} };
+    DB.getEmployees().forEach(e => { snap.employees[e.maNV] = e; });
+    DB.getRecords().forEach(r => { const b = 'records/' + monthOf(r); (snap[b] = snap[b] || {})[r.id] = r; });
+    Object.entries(DB._cache.config).forEach(([k, v]) => { if (!SKIP_CFG.includes(k) && !k.startsWith('ptx_sync') && v !== undefined) snap.config[k] = { key: k, value: v }; });
+    DB.getDepartments().forEach((n, i) => { snap.departments[n] = { name: n, o: i }; });
+    try {
+      const ct = await ProjectStore.readAll();
+      ct.projects.forEach(p => { snap.projects[p.id] = p; });
+      ct.engineers.forEach(p => { snap.engineers[p.name] = p; });
+      ct.teams.forEach(p => { snap.teams[p.name] = p; });
+    } catch (e) {}
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith('daily_')) continue;
+      const raw = localStorage.getItem(k);
+      let arr = null; try { arr = JSON.parse(raw); } catch (e) {}
+      if (k === 'daily_work_reports_v5' && Array.isArray(arr)) arr.forEach(j => { const id = j && (j.id || 'h' + Core.hash(j)); snap.tasks['job:' + id] = j; });
+      else if (k === 'daily_job_titles' && Array.isArray(arr)) arr.forEach(n => { snap.tasks['title:' + n] = { name: n }; });
+      else snap.tasks['kv:' + k] = { key: k, value: raw };
+    }
+    return snap;
+  },
+  async apply(name, up, rm) {
+    const ids = Object.keys(up);
+    if (name === 'employees') {
+      for (const id of rm) await DB.deleteEmployee(id);
+      for (const id of ids) await DB.saveEmployee(up[id]);
+    } else if (name.startsWith('records/')) {
+      for (const id of rm) await DB.deleteRecord(id);
+      for (const id of ids) {
+        const r = up[id], i = DB._cache.records.findIndex(x => x.id === id);
+        if (i >= 0) DB._cache.records[i] = r; else DB._cache.records.push(r);
+        await DB._put('records', r);
+      }
+    } else if (name === 'config') {
+      for (const id of rm) { delete DB._cache.config[id]; await DB._delete('config', id); }
+      for (const id of ids) await DB.setConfig(up[id].key, up[id].value);
+    } else if (name === 'departments') {
+      const cur = DB.getDepartments().map((n, i) => ({ name: n, o: i }));
+      const map = new Map(cur.map(d => [d.name, d]));
+      rm.forEach(n => map.delete(n)); ids.forEach(n => map.set(n, up[n]));
+      await DB.saveDepartments([...map.values()].sort((a, b) => (a.o - b.o) || a.name.localeCompare(b.name)).map(d => d.name));
+    } else if (name === 'projects' || name === 'engineers' || name === 'teams') {
+      const ct = await ProjectStore.readAll(); const key = name === 'projects' ? 'id' : 'name';
+      const map = new Map(ct[name].map(x => [x[key], x]));
+      rm.forEach(k => map.delete(k)); ids.forEach(k => map.set(k, up[k]));
+      ct[name] = [...map.values()]; await ProjectStore.writeAll(ct);
+    } else if (name === 'tasks') {
+      const jobsK = 'daily_work_reports_v5', titlesK = 'daily_job_titles';
+      const rd = k => { try { const a = JSON.parse(localStorage.getItem(k)); return Array.isArray(a) ? a : []; } catch (e) { return []; } };
+      let jobs = rd(jobsK), titles = rd(titlesK), touchJ = false, touchT = false;
+      const jid = j => j && (j.id || 'h' + Core.hash(j));
+      for (const id of rm) {
+        if (id.startsWith('job:')) { jobs = jobs.filter(j => 'job:' + jid(j) !== id); touchJ = true; }
+        else if (id.startsWith('title:')) { titles = titles.filter(n => 'title:' + n !== id); touchT = true; }
+        else if (id.startsWith('kv:')) localStorage.removeItem(id.slice(3));
+      }
+      for (const id of ids) {
+        const d = up[id];
+        if (id.startsWith('job:')) { const i = jobs.findIndex(j => 'job:' + jid(j) === id); if (i >= 0) jobs[i] = d; else jobs.push(d); touchJ = true; }
+        else if (id.startsWith('title:')) { if (!titles.includes(d.name)) titles.push(d.name); touchT = true; }
+        else if (id.startsWith('kv:')) localStorage.setItem(d.key, d.value);
+      }
+      if (touchJ) localStorage.setItem(jobsK, JSON.stringify(jobs));
+      if (touchT) localStorage.setItem(titlesK, JSON.stringify(titles));
+    }
+  }
+};
+
+/* ---------- Chạy đồng bộ ---------- */
+function loadCfg() { S.cfg = ls.get(CFG_KEY); return S.cfg; }
+function saveCfg() { ls.set(CFG_KEY, S.cfg); }
+const connected = () => !!(S.cfg && S.cfg.clientId && S.cfg.driveId && S.cfg.itemId && Auth.signedIn());
+
+async function ensureFolder() {
+  const c = S.cfg;
+  if (c.driveId && c.itemId) return;
+  const tok = await Auth.token(), H = { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' };
+  let r = await fetch(Core.GRAPH + '/me/drive/root:/' + FOLDER + '?$select=id,parentReference', { headers: H });
+  if (r.status === 404) {
+    r = await fetch(Core.GRAPH + '/me/drive/root/children', { method: 'POST', headers: H,
+      body: JSON.stringify({ name: FOLDER, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }) });
+  }
+  if (!r.ok) throw new Error('Không tạo/đọc được thư mục ' + FOLDER + ' trên OneDrive (' + r.status + ')');
+  const j = await r.json();
+  c.itemId = j.id; c.driveId = (j.parentReference && j.parentReference.driveId) || (await (await fetch(Core.GRAPH + '/me/drive?$select=id', { headers: H })).json()).id;
+  saveCfg();
+}
+
+function refreshUI(applied) {
+  try {
+    const main = [...applied].some(n => ['employees', 'config', 'departments'].includes(n) || n.startsWith('records/'));
+    if (main) {
+      syncStateFromDB(); Config.load(); Auto.load(); Dept.render(); Employee.renderList();
+      if (State.currentUser) { App.render(); Alerts.check(); }
+    }
+    if ([...applied].some(n => ['projects', 'engineers', 'teams'].includes(n))) { Projects.loaded = false; if (State.currentUser && document.getElementById('pageCongTrinh').classList.contains('active')) Projects.load(); }
+    if ([...applied].includes('tasks')) { TaskApp.loaded = false; if (State.currentUser && document.getElementById('pageTask').classList.contains('active')) TaskApp.load(); }
+  } catch (e) { console.warn('refreshUI', e); }
+}
+
+async function syncNow(opts) {
+  if (S.busy || !connected() || !navigator.onLine) return;
+  S.busy = true; S.err = ''; paint();
+  try {
+    await ensureFolder();
+    if (!S.engine) S.engine = Core.createEngine({ adapter: Adapter, kv: KV,
+      remote: Core.createGraphRemote({ fetch: (u, i) => fetch(u, i), token: () => Auth.token(), driveId: S.cfg.driveId, itemId: S.cfg.itemId }) });
+    const rep = await S.engine.cycle(Object.assign({ allowMass: S.allowMass }, opts || {}));
+    S.allowMass = false; S.blocked = rep.blocked;
+    S.last = Date.now(); ls.set(LAST_KEY, { t: S.last, rep: { pushed: rep.pushed, pulled: rep.pulled, removed: rep.removed } });
+    if (rep.applied.size) { refreshUI(rep.applied); if (typeof Toast !== 'undefined' && (rep.pulled || rep.removed)) Toast.info('☁️ Đã nhận dữ liệu mới từ OneDrive'); }
+  } catch (e) {
+    console.warn('sync', e);
+    S.err = e.needLogin ? 'Cần đăng nhập lại Microsoft' : (e.message || String(e));
+    if (e.needLogin) ls.del(TOK_KEY);
+  } finally { S.busy = false; paint(); }
+}
+const kick = () => { clearTimeout(S.kickT); S.kickT = setTimeout(() => syncNow(), 2500); };
+
+/* ---------- Giao diện ---------- */
+function ago(t) { if (!t) return 'chưa lần nào'; const s = Math.round((Date.now() - t) / 1000); return s < 60 ? s + ' giây trước' : s < 3600 ? Math.round(s / 60) + ' phút trước' : new Date(t).toLocaleString('vi-VN'); }
+function paint() {
+  const st = !S.cfg ? 'off' : !connected() ? 'login' : S.busy ? 'busy' : S.err ? 'err' : 'ok';
+  const txt = { off: 'Chưa kết nối OneDrive', login: 'Cần đăng nhập Microsoft', busy: 'Đang đồng bộ...', err: 'Lỗi đồng bộ', ok: 'Đã đồng bộ ' + ago(S.last) }[st];
+  const color = { off: '#64748b', login: '#b45309', busy: '#0369a1', err: '#b91c1c', ok: '#15803d' }[st];
+  const chip = document.getElementById('syncChip');
+  if (chip) { chip.textContent = '☁️ ' + (st === 'ok' ? 'Đã đồng bộ' : st === 'busy' ? 'Đang đồng bộ' : st === 'off' ? 'Offline' : 'Cần chú ý'); chip.style.color = color; chip.title = txt + (S.err ? ': ' + S.err : ''); }
+  const a = document.getElementById('syncLoginLine');
+  if (a) { a.innerHTML = '<span style="color:' + color + ';">☁️ ' + txt + '</span>'; }
+  const box = document.getElementById('syncPanel');
+  if (box) {
+    const lastRep = (ls.get(LAST_KEY) || {}).rep;
+    const code = S.cfg && S.cfg.driveId ? makeCode(S.cfg) : '';
+    box.innerHTML =
+      '<div style="font-weight:700;color:' + color + ';margin-bottom:6px;">' + txt + '</div>' +
+      (S.err ? '<div style="color:#b91c1c;font-size:12.5px;margin-bottom:6px;">⚠️ ' + U.esc(S.err) + '</div>' : '') +
+      (S.blocked.length ? '<div style="color:#b45309;font-size:12.5px;margin-bottom:6px;">🛑 ' + S.blocked.map(U.esc).join('<br>') +
+        '<br><button class="btn-primary" style="width:auto;padding:6px 12px;font-size:12px;margin-top:6px;" onclick="PTXSync.confirmMass()">Xác nhận: đồng bộ cả việc xóa</button></div>' : '') +
+      (lastRep ? '<div style="font-size:12px;color:#64748b;margin-bottom:8px;">Lần gần nhất: gửi ' + lastRep.pushed + ' · nhận ' + lastRep.pulled + ' · xóa ' + lastRep.removed + ' bản ghi</div>' : '') +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+      (S.cfg ? '<button class="btn-primary" style="width:auto;padding:9px 14px;font-size:13px;" onclick="PTXSync.syncNow()">🔄 Đồng bộ ngay</button>' : '') +
+      '<button class="btn-primary" style="width:auto;padding:9px 14px;font-size:13px;" onclick="PTXSync.openConnect()">' + (S.cfg ? '🔑 Đăng nhập lại / đổi kết nối' : '☁️ Kết nối OneDrive') + '</button>' +
+      (S.cfg ? '<button class="btn-ghost" style="width:auto;padding:9px 14px;font-size:13px;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;" onclick="PTXSync.disconnect()">⛔ Ngắt kết nối</button>' : '') +
+      '</div>' +
+      (code ? '<div style="margin-top:12px;font-size:12.5px;"><b>Mã kết nối</b> (dán vào máy khác ở màn hình đăng nhập, mục ☁️ Kết nối OneDrive):' +
+        '<textarea readonly rows="3" style="width:100%;margin-top:4px;font-size:11px;" onclick="this.select()">' + code + '</textarea>' +
+        '<button class="btn-ghost" style="width:auto;padding:6px 12px;font-size:12px;margin-top:4px;" onclick="PTXSync.copyCode()">📋 Sao chép mã</button></div>' : '');
+  }
+}
+
+function modal(html) {
+  closeModal();
+  const m = document.createElement('div'); m.id = 'syncModal';
+  m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px;';
+  m.innerHTML = '<div style="background:var(--card-solid,#fff);color:var(--text-primary,#111);max-width:460px;width:100%;border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.35);max-height:90vh;overflow:auto;">' + html + '</div>';
+  m.addEventListener('mousedown', e => { if (e.target === m) closeModal(); });
+  document.body.appendChild(m);
+}
+function closeModal() { const m = document.getElementById('syncModal'); if (m) m.remove(); }
+
+const api = {
+  async init() {
+    loadCfg();
+    try { if (S.cfg && await Auth.finish()) { await ensureFolder(); if (typeof Toast !== 'undefined') Toast.success('☁️ Đã đăng nhập Microsoft!'); } }
+    catch (e) { S.err = e.message; }
+    const l = ls.get(LAST_KEY); if (l) S.last = l.t;
+    paint();
+    clearInterval(S.timer); S.timer = setInterval(() => { if (!document.hidden) syncNow(); else paint(); }, 20000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
+    window.addEventListener('online', () => syncNow());
+    for (const fn of ['_put', '_delete', '_clear']) { const o = DB[fn]; DB[fn] = function () { kick(); return o.apply(this, arguments); }; }
+    setTimeout(() => syncNow(), 1500);
+  },
+  isMobile() { return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); },
+  syncNow() { return syncNow(); },
+  confirmMass() { S.allowMass = true; syncNow(); },
+  paint,
+  openConnect() {
+    const has = !!S.cfg;
+    modal('<h3 style="margin:0 0 10px;">☁️ Kết nối OneDrive</h3>' +
+      '<div style="font-size:13px;line-height:1.6;margin-bottom:10px;">' +
+      '• <b>Máy của admin (lần đầu):</b> dán <b>Client ID</b> của ứng dụng đã đăng ký trên Microsoft Entra.<br>' +
+      '• <b>Máy khác:</b> dán <b>Mã kết nối</b> do admin gửi (xem ở Cài đặt → Đồng bộ OneDrive).<br>' +
+      'Sau đó bấm Đăng nhập Microsoft.</div>' +
+      '<textarea id="syncInput" rows="4" style="width:100%;font-size:12px;" placeholder="Client ID hoặc Mã kết nối">' + (has ? makeCode(S.cfg) || U.esc(S.cfg.clientId) : '') + '</textarea>' +
+      '<div id="syncModalErr" style="color:#b91c1c;font-size:12.5px;min-height:18px;margin-top:4px;"></div>' +
+      '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">' +
+      '<button class="btn-ghost" style="width:auto;padding:9px 14px;font-size:13px;background:#f1f5f9;color:#475569;border:1px solid var(--border-color);" onclick="PTXSync.closeModal()">Hủy</button>' +
+      '<button class="btn-primary" style="width:auto;padding:9px 16px;font-size:13px;" onclick="PTXSync.doConnect()">Đăng nhập Microsoft</button></div>');
+  },
+  async doConnect() {
+    try {
+      const p = parseInput(document.getElementById('syncInput').value);
+      const same = S.cfg && S.cfg.clientId === p.clientId && (!p.driveId || S.cfg.driveId === p.driveId);
+      if (!same) { await KV.clear(); S.engine = null; }
+      S.cfg = Object.assign({}, same ? S.cfg : {}, p); saveCfg(); ls.del(TOK_KEY);
+      await Auth.start();
+    } catch (e) { const el = document.getElementById('syncModalErr'); if (el) el.textContent = e.message; }
+  },
+  closeModal,
+  copyCode() { const t = makeCode(S.cfg); (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => Toast.success('📋 Đã sao chép mã'), () => { const ta = document.querySelector('#syncPanel textarea'); if (ta) { ta.select(); document.execCommand('copy'); } }); },
+  async disconnect() {
+    if (!confirm('Ngắt kết nối OneDrive trên máy này?\nDữ liệu trên máy và trên OneDrive đều được giữ nguyên.')) return;
+    ls.del(CFG_KEY); ls.del(TOK_KEY); ls.del(LAST_KEY); await KV.clear(); S.cfg = null; S.engine = null; S.err = ''; S.last = null; paint();
+  },
+  state: S, Auth, Adapter, parseInput, makeCode
+};
+return api;
+})();
+
+
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 window.addEventListener('DOMContentLoaded', () => App.init());
 </script>
