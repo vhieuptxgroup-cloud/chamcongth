@@ -1,7 +1,7 @@
 /* ===== PTX · Đồng bộ OneDrive (Microsoft Graph) =====
- * Mỗi "bucket" là 1 file JSON trong thư mục OneDrive (employees, config, departments, projects, engineers, teams,
+ * Mỗi "bucket" là một nhóm bản ghi (employees, config, departments, projects, engineers, teams,
  * tasks, records/YYYY-MM). Trong file: { id: doc | {_del:true,_u} }. Gộp 3 chiều theo từng bản ghi
- * (local ↔ lần đồng bộ trước ↔ OneDrive), bản mới hơn (_u) thắng khi cùng sửa một bản ghi.
+ * (local ↔ lần đồng bộ trước ↔ đám mây), bản mới hơn (_u) thắng khi cùng sửa một bản ghi.
  */
 (function (root) {
 'use strict';
@@ -132,86 +132,112 @@ function createEngine(o) {
   return { cycle, syncBucket };
 }
 
-/* ---------- Graph: đọc/ghi file trong thư mục OneDrive ---------- */
-const GRAPH = 'https://graph.microsoft.com/v1.0';
-function enc(path) { return path.split('/').map(encodeURIComponent).join('/'); }
+/* ---------- Firestore (REST): mỗi bản ghi = 1 document trong collection "ptx" ---------- */
+const LIMIT = 1500;
+const normTs = t => { const m = /^(.*?)(\.(\d+))?Z$/.exec(t || ''); return m ? m[1] + '.' + (m[3] || '').padEnd(9, '0') : (t || ''); };
+const docIdOf = (b, i) => btoa(unescape(encodeURIComponent(b + '|' + i))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
-function createGraphRemote(o) { // o: {fetch, token(), driveId, itemId}
+function createFirestoreRemote(o) { // o: {fetch, token(), projectId, kv}
   const f = o.fetch;
-  const base = () => GRAPH + '/drives/' + o.driveId + '/items/' + o.itemId;
-  async function call(url, init) {
+  const root = 'projects/' + o.projectId + '/databases/(default)/documents';
+  const base = 'https://firestore.googleapis.com/v1/' + root;
+  let cache = null, stale = false;
+  async function load() { if (!cache) cache = (await o.kv.get('rc')) || { u: '1970-01-01T00:00:00Z', docs: {} }; }
+  async function save() { await o.kv.set('rc', cache); }
+  async function post(url, body) {
     const tok = await o.token();
-    const h = Object.assign({ Authorization: 'Bearer ' + tok }, (init && init.headers) || {});
-    const res = await f(url, Object.assign({}, init, { headers: h }));
-    if (res.status === 401) { const e = new Error('Hết phiên đăng nhập Microsoft'); e.needLogin = true; e.status = 401; throw e; }
-    return res;
+    const res = await f(url, { method: 'POST', headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (res.ok) return res.json();
+    let j = {}; try { j = await res.json(); } catch (e) {}
+    const er = (Array.isArray(j) ? j[0] : j).error || {};
+    const e = new Error(er.message || ('HTTP ' + res.status)); e.status = res.status; e.code = er.status || '';
+    if (res.status === 401) { e.needLogin = true; e.message = 'Phiên đăng nhập Firebase hết hạn'; }
+    else if (res.status === 403 || e.code === 'PERMISSION_DENIED') { e.permission = true; e.message = 'Không có quyền truy cập dữ liệu: kiểm tra Firestore Rules và email đồng bộ'; }
+    else if (res.status === 404) e.message = 'Chưa tạo Firestore Database trong dự án Firebase (hoặc sai projectId)';
+    else if (res.status === 400 || res.status === 409 || res.status === 412) { if (/FAILED_PRECONDITION|ABORTED|ALREADY_EXISTS|NOT_FOUND/.test(e.code)) e.status = 412; }
+    else if (res.status === 429) e.message = 'Vượt hạn mức Firestore miễn phí hôm nay, thử lại sau';
+    throw e;
   }
-  async function fail(res, what) {
-    let msg = ''; try { const j = await res.json(); msg = (j.error && (j.error.message || j.error.code)) || ''; } catch (e) {}
-    const e = new Error(what + ' (' + res.status + ')' + (msg ? ': ' + msg : '')); e.status = res.status;
-    const ra = res.headers && res.headers.get && res.headers.get('Retry-After'); if (ra) e.retryAfter = +ra;
-    return e;
-  }
-  async function children(itemUrl) {
-    const out = []; let url = itemUrl + '/children?$select=id,name,eTag,folder&$top=500';
-    while (url) {
-      const res = await call(url);
-      if (!res.ok) throw await fail(res, 'Không đọc được danh sách OneDrive');
-      const j = await res.json(); out.push(...(j.value || [])); url = j['@odata.nextLink'] || null;
+  async function refresh() {
+    await load(); let changed = false;
+    for (;;) {
+      const arr = await post(base + ':runQuery', { structuredQuery: { from: [{ collectionId: 'ptx' }],
+        where: { fieldFilter: { field: { fieldPath: 'u' }, op: 'GREATER_THAN_OR_EQUAL', value: { timestampValue: cache.u } } },
+        orderBy: [{ field: { fieldPath: 'u' }, direction: 'ASCENDING' }], limit: LIMIT } });
+      let n = 0, last = cache.u;
+      for (const r of arr) {
+        if (!r.document) continue; n++;
+        const d = r.document, fl = d.fields || {}, id = d.name.split('/').pop();
+        const u = fl.u && fl.u.timestampValue; let e; try { e = JSON.parse(fl.d.stringValue); } catch (x) { continue; }
+        const prev = cache.docs[id];
+        if (!prev || prev.t !== d.updateTime) changed = true;
+        cache.docs[id] = { b: fl.b.stringValue, i: fl.i.stringValue, t: d.updateTime, u, e };
+        if (u && normTs(u) > normTs(last)) last = u;
+      }
+      const moved = last !== cache.u; cache.u = last;
+      if (n < LIMIT || !moved) break;
     }
+    if (changed) await save();
+    stale = false;
+  }
+  // "phiên bản" của một bucket = dấu vân tay của (id, updateTime) mọi document, không phụ thuộc thứ tự
+  const fp = (did, d) => { let h = 5381; const x = did + d.t; for (let i = 0; i < x.length; i++) h = (Math.imul(h, 33) + x.charCodeAt(i)) | 0; return h >>> 0; };
+  function summary() {
+    const out = {};
+    for (const did in cache.docs) {
+      const d = cache.docs[did], o = out[d.b] || (out[d.b] = { n: 0, sum: 0, max: '' });
+      o.n++; o.sum = (o.sum + fp(did, d)) % 4294967296; const u = normTs(d.u); if (u > o.max) o.max = u;
+    }
+    for (const b in out) out[b] = out[b].max + '#' + out[b].n + '#' + out[b].sum;
     return out;
+  }
+  function bucket(name) {
+    const map = {}; let any = false;
+    for (const id in cache.docs) { const d = cache.docs[id]; if (d.b !== name) continue; any = true; map[d.i] = d.e; }
+    return any ? { map, ver: summary()[name] } : null;
   }
   return {
     async list() {
-      const out = {};
-      const top = await children(base());
-      for (const it of top) {
-        if (it.folder && it.name === 'records') {
-          for (const c of await children(GRAPH + '/drives/' + o.driveId + '/items/' + it.id))
-            if (/\.json$/.test(c.name)) out['records/' + c.name.replace(/\.json$/, '')] = { etag: c.eTag };
-        } else if (!it.folder && /\.json$/.test(it.name)) out[it.name.replace(/\.json$/, '')] = { etag: it.eTag };
-      }
+      await refresh(); const out = {}, sm = summary();
+      for (const b in sm) out[b] = { etag: sm[b] };
       return out;
     },
     async get(name) {
-      const meta = await call(base() + ':/' + enc(name) + '.json?$select=id,eTag');
-      if (meta.status === 404) return null;
-      if (!meta.ok) throw await fail(meta, 'Không đọc được ' + name);
-      const m = await meta.json();
-      const res = await call(base() + ':/' + enc(name) + '.json:/content');
-      if (res.status === 404) return null;
-      if (!res.ok) throw await fail(res, 'Không tải được ' + name);
-      let map = {}; try { map = JSON.parse(await res.text() || '{}'); } catch (e) { map = {}; }
-      return { map, etag: m.eTag };
+      await load(); if (stale) await refresh();
+      const b = bucket(name); return b ? { map: b.map, etag: b.ver } : null;
     },
     async put(name, map, etag) {
-      const body = JSON.stringify(map);
-      const path = base() + ':/' + enc(name) + '.json';
-      if (body.length > 3.5 * 1024 * 1024) {
-        const s = await call(path + ':/createUploadSession', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }) });
-        if (!s.ok) throw await fail(s, 'Không tạo được phiên tải lên');
-        const { uploadUrl } = await s.json();
-        const bytes = new TextEncoder().encode(body); const CH = 320 * 1024 * 10; let last = null;
-        for (let p = 0; p < bytes.length; p += CH) {
-          const part = bytes.slice(p, Math.min(p + CH, bytes.length));
-          const r = await f(uploadUrl, { method: 'PUT', headers: { 'Content-Range': 'bytes ' + p + '-' + (p + part.length - 1) + '/' + bytes.length }, body: part });
-          if (!r.ok && r.status !== 202) throw await fail(r, 'Lỗi tải lên ' + name);
-          if (r.status !== 202) last = await r.json();
-        }
-        return last && last.eTag;
+      await load();
+      const cur = bucket(name);
+      if ((cur ? cur.ver : null) !== (etag || null)) { stale = true; const e = new Error('bucket đã đổi'); e.status = 412; throw e; }
+      const writes = [], meta = [];
+      for (const id in map) {
+        const did = docIdOf(name, id), prev = cache.docs[did];
+        if (prev && stable(prev.e) === stable(map[id])) continue;
+        const json = JSON.stringify(map[id]);
+        if (json.length > 900000) throw new Error('Bản ghi "' + id + '" quá lớn (>900KB), không đồng bộ được. Hãy giảm kích thước ảnh.');
+        writes.push({ update: { name: root + '/ptx/' + did, fields: { b: { stringValue: name }, i: { stringValue: id }, d: { stringValue: json } } },
+          updateTransforms: [{ fieldPath: 'u', setToServerValue: 'REQUEST_TIME' }], currentDocument: prev ? { updateTime: prev.t } : { exists: false } });
+        meta.push({ did, b: name, i: id, e: map[id] });
       }
-      const headers = { 'Content-Type': 'application/json' };
-      let url = path + ':/content';
-      if (etag) headers['If-Match'] = etag; else url += '?@microsoft.graph.conflictBehavior=fail';
-      const res = await call(url, { method: 'PUT', headers, body });
-      if (!res.ok) throw await fail(res, 'Không ghi được ' + name);
-      return (await res.json()).eTag;
+      for (const did in cache.docs) { const d = cache.docs[did]; if (d.b === name && !(d.i in map)) { writes.push({ delete: root + '/ptx/' + did, currentDocument: { updateTime: d.t } }); meta.push({ did, del: true }); } }
+      for (let p = 0; p < writes.length; p += 200) {
+        let r;
+        try { r = await post(base + ':commit', { writes: writes.slice(p, p + 200) }); }
+        catch (e) { if (e.status === 412) stale = true; throw e; }
+        r.writeResults.forEach((w, k) => {
+          const m = meta[p + k];
+          if (m.del) delete cache.docs[m.did];
+          else cache.docs[m.did] = { b: m.b, i: m.i, t: w.updateTime, u: w.transformResults && w.transformResults[0] && w.transformResults[0].timestampValue, e: m.e };
+        });
+      }
+      await save();
+      const nb = bucket(name); return nb ? nb.ver : null;
     }
   };
 }
 
-const api = { stable, hash, strip, createEngine, createGraphRemote, GRAPH };
+const api = { stable, hash, strip, createEngine, createFirestoreRemote, docIdOf };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 root.PTXSyncCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

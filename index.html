@@ -406,7 +406,7 @@ html[data-theme="dark"] #khungNgayPhepNhanVien b{color:#fff;}
       👑 Admin: <b>admin / admin123</b><br>
       👤 Nhân viên: <b>mã NV / 123456</b>
     </div>
-    <div style="margin-top:12px;text-align:center;font-size:13px;"><div id="syncLoginLine" style="margin-bottom:6px;"></div><button type="button" class="btn-ghost" style="width:auto;padding:8px 14px;font-size:12.5px;background:#f1f5f9;color:#475569;border:1px solid var(--border-color);" onclick="PTXSync.openConnect()">☁️ Kết nối OneDrive (đồng bộ dữ liệu)</button></div>
+    <div style="margin-top:12px;text-align:center;font-size:13px;"><div id="syncLoginLine" style="margin-bottom:6px;"></div><button type="button" class="btn-ghost" style="width:auto;padding:8px 14px;font-size:12.5px;background:#f1f5f9;color:#475569;border:1px solid var(--border-color);" onclick="PTXSync.openConnect()">☁️ Kết nối đồng bộ dữ liệu</button></div>
   </div>
 
   <div id="appContainer">
@@ -722,8 +722,8 @@ html[data-theme="dark"] #khungNgayPhepNhanVien b{color:#fff;}
           </div>
 
           <div class="settings-card" style="grid-column:1/-1;">
-            <h4>☁️ Đồng bộ OneDrive</h4>
-            <div class="settings-note">Các máy cùng kết nối một thư mục OneDrive sẽ tự cập nhật dữ liệu cho nhau (khoảng 20 giây/lần): chấm công, nhân sự, công trình, công việc, cài đặt. Cần có mạng; khi mất mạng app vẫn chạy và tự đồng bộ lại khi có mạng. Nhân viên chỉ dùng trên máy tính.</div>
+            <h4>☁️ Đồng bộ dữ liệu (Firebase)</h4>
+            <div class="settings-note">Các máy cùng kết nối một dự án Firebase sẽ tự cập nhật dữ liệu cho nhau (khoảng 1 phút/lần, và ngay sau khi có thay đổi): chấm công, nhân sự, công trình, công việc, cài đặt. Cần có mạng; khi mất mạng app vẫn chạy và tự đồng bộ lại khi có mạng. Nhân viên chỉ dùng trên máy tính.</div>
             <div id="syncPanel"></div>
           </div>
 
@@ -2980,7 +2980,7 @@ const Icons = {
       doc.head.appendChild(st);
     } catch (e) {}
     let q = new Set(), t = null;
-    const run = () => { t = null; const roots = [...q]; q.clear(); roots.forEach(r => { if (r.isConnected !== false) this.upgrade(r); }); };
+    const run = () => { t = null; const roots = [...q]; q.clear(); roots.forEach(r => { if (r && r.isConnected !== false) this.upgrade(r); }); };
     new MutationObserver(ms => {
       ms.forEach(m => m.addedNodes.forEach(n => q.add(n.nodeType === 3 ? n.parentNode : n)));
       if (q.size && !t) t = (doc.defaultView || window).requestAnimationFrame(run);
@@ -3046,11 +3046,11 @@ const LiveClock = {
   start() { this.tick(); setInterval(() => this.tick(), 1000); }
 };
 window.addEventListener('DOMContentLoaded', () => LiveClock.start());
-/* ===== ĐỒNG BỘ ONEDRIVE ===== */
+/* ===== ĐỒNG BỘ ĐÁM MÂY (FIREBASE) ===== */
 /* ===== PTX · Đồng bộ OneDrive (Microsoft Graph) =====
- * Mỗi "bucket" là 1 file JSON trong thư mục OneDrive (employees, config, departments, projects, engineers, teams,
+ * Mỗi "bucket" là một nhóm bản ghi (employees, config, departments, projects, engineers, teams,
  * tasks, records/YYYY-MM). Trong file: { id: doc | {_del:true,_u} }. Gộp 3 chiều theo từng bản ghi
- * (local ↔ lần đồng bộ trước ↔ OneDrive), bản mới hơn (_u) thắng khi cùng sửa một bản ghi.
+ * (local ↔ lần đồng bộ trước ↔ đám mây), bản mới hơn (_u) thắng khi cùng sửa một bản ghi.
  */
 (function (root) {
 'use strict';
@@ -3181,97 +3181,122 @@ function createEngine(o) {
   return { cycle, syncBucket };
 }
 
-/* ---------- Graph: đọc/ghi file trong thư mục OneDrive ---------- */
-const GRAPH = 'https://graph.microsoft.com/v1.0';
-function enc(path) { return path.split('/').map(encodeURIComponent).join('/'); }
+/* ---------- Firestore (REST): mỗi bản ghi = 1 document trong collection "ptx" ---------- */
+const LIMIT = 1500;
+const normTs = t => { const m = /^(.*?)(\.(\d+))?Z$/.exec(t || ''); return m ? m[1] + '.' + (m[3] || '').padEnd(9, '0') : (t || ''); };
+const docIdOf = (b, i) => btoa(unescape(encodeURIComponent(b + '|' + i))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
-function createGraphRemote(o) { // o: {fetch, token(), driveId, itemId}
+function createFirestoreRemote(o) { // o: {fetch, token(), projectId, kv}
   const f = o.fetch;
-  const base = () => GRAPH + '/drives/' + o.driveId + '/items/' + o.itemId;
-  async function call(url, init) {
+  const root = 'projects/' + o.projectId + '/databases/(default)/documents';
+  const base = 'https://firestore.googleapis.com/v1/' + root;
+  let cache = null, stale = false;
+  async function load() { if (!cache) cache = (await o.kv.get('rc')) || { u: '1970-01-01T00:00:00Z', docs: {} }; }
+  async function save() { await o.kv.set('rc', cache); }
+  async function post(url, body) {
     const tok = await o.token();
-    const h = Object.assign({ Authorization: 'Bearer ' + tok }, (init && init.headers) || {});
-    const res = await f(url, Object.assign({}, init, { headers: h }));
-    if (res.status === 401) { const e = new Error('Hết phiên đăng nhập Microsoft'); e.needLogin = true; e.status = 401; throw e; }
-    return res;
+    const res = await f(url, { method: 'POST', headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (res.ok) return res.json();
+    let j = {}; try { j = await res.json(); } catch (e) {}
+    const er = (Array.isArray(j) ? j[0] : j).error || {};
+    const e = new Error(er.message || ('HTTP ' + res.status)); e.status = res.status; e.code = er.status || '';
+    if (res.status === 401) { e.needLogin = true; e.message = 'Phiên đăng nhập Firebase hết hạn'; }
+    else if (res.status === 403 || e.code === 'PERMISSION_DENIED') { e.permission = true; e.message = 'Không có quyền truy cập dữ liệu: kiểm tra Firestore Rules và email đồng bộ'; }
+    else if (res.status === 404) e.message = 'Chưa tạo Firestore Database trong dự án Firebase (hoặc sai projectId)';
+    else if (res.status === 400 || res.status === 409 || res.status === 412) { if (/FAILED_PRECONDITION|ABORTED|ALREADY_EXISTS|NOT_FOUND/.test(e.code)) e.status = 412; }
+    else if (res.status === 429) e.message = 'Vượt hạn mức Firestore miễn phí hôm nay, thử lại sau';
+    throw e;
   }
-  async function fail(res, what) {
-    let msg = ''; try { const j = await res.json(); msg = (j.error && (j.error.message || j.error.code)) || ''; } catch (e) {}
-    const e = new Error(what + ' (' + res.status + ')' + (msg ? ': ' + msg : '')); e.status = res.status;
-    const ra = res.headers && res.headers.get && res.headers.get('Retry-After'); if (ra) e.retryAfter = +ra;
-    return e;
-  }
-  async function children(itemUrl) {
-    const out = []; let url = itemUrl + '/children?$select=id,name,eTag,folder&$top=500';
-    while (url) {
-      const res = await call(url);
-      if (!res.ok) throw await fail(res, 'Không đọc được danh sách OneDrive');
-      const j = await res.json(); out.push(...(j.value || [])); url = j['@odata.nextLink'] || null;
+  async function refresh() {
+    await load(); let changed = false;
+    for (;;) {
+      const arr = await post(base + ':runQuery', { structuredQuery: { from: [{ collectionId: 'ptx' }],
+        where: { fieldFilter: { field: { fieldPath: 'u' }, op: 'GREATER_THAN_OR_EQUAL', value: { timestampValue: cache.u } } },
+        orderBy: [{ field: { fieldPath: 'u' }, direction: 'ASCENDING' }], limit: LIMIT } });
+      let n = 0, last = cache.u;
+      for (const r of arr) {
+        if (!r.document) continue; n++;
+        const d = r.document, fl = d.fields || {}, id = d.name.split('/').pop();
+        const u = fl.u && fl.u.timestampValue; let e; try { e = JSON.parse(fl.d.stringValue); } catch (x) { continue; }
+        const prev = cache.docs[id];
+        if (!prev || prev.t !== d.updateTime) changed = true;
+        cache.docs[id] = { b: fl.b.stringValue, i: fl.i.stringValue, t: d.updateTime, u, e };
+        if (u && normTs(u) > normTs(last)) last = u;
+      }
+      const moved = last !== cache.u; cache.u = last;
+      if (n < LIMIT || !moved) break;
     }
+    if (changed) await save();
+    stale = false;
+  }
+  // "phiên bản" của một bucket = dấu vân tay của (id, updateTime) mọi document, không phụ thuộc thứ tự
+  const fp = (did, d) => { let h = 5381; const x = did + d.t; for (let i = 0; i < x.length; i++) h = (Math.imul(h, 33) + x.charCodeAt(i)) | 0; return h >>> 0; };
+  function summary() {
+    const out = {};
+    for (const did in cache.docs) {
+      const d = cache.docs[did], o = out[d.b] || (out[d.b] = { n: 0, sum: 0, max: '' });
+      o.n++; o.sum = (o.sum + fp(did, d)) % 4294967296; const u = normTs(d.u); if (u > o.max) o.max = u;
+    }
+    for (const b in out) out[b] = out[b].max + '#' + out[b].n + '#' + out[b].sum;
     return out;
+  }
+  function bucket(name) {
+    const map = {}; let any = false;
+    for (const id in cache.docs) { const d = cache.docs[id]; if (d.b !== name) continue; any = true; map[d.i] = d.e; }
+    return any ? { map, ver: summary()[name] } : null;
   }
   return {
     async list() {
-      const out = {};
-      const top = await children(base());
-      for (const it of top) {
-        if (it.folder && it.name === 'records') {
-          for (const c of await children(GRAPH + '/drives/' + o.driveId + '/items/' + it.id))
-            if (/\.json$/.test(c.name)) out['records/' + c.name.replace(/\.json$/, '')] = { etag: c.eTag };
-        } else if (!it.folder && /\.json$/.test(it.name)) out[it.name.replace(/\.json$/, '')] = { etag: it.eTag };
-      }
+      await refresh(); const out = {}, sm = summary();
+      for (const b in sm) out[b] = { etag: sm[b] };
       return out;
     },
     async get(name) {
-      const meta = await call(base() + ':/' + enc(name) + '.json?$select=id,eTag');
-      if (meta.status === 404) return null;
-      if (!meta.ok) throw await fail(meta, 'Không đọc được ' + name);
-      const m = await meta.json();
-      const res = await call(base() + ':/' + enc(name) + '.json:/content');
-      if (res.status === 404) return null;
-      if (!res.ok) throw await fail(res, 'Không tải được ' + name);
-      let map = {}; try { map = JSON.parse(await res.text() || '{}'); } catch (e) { map = {}; }
-      return { map, etag: m.eTag };
+      await load(); if (stale) await refresh();
+      const b = bucket(name); return b ? { map: b.map, etag: b.ver } : null;
     },
     async put(name, map, etag) {
-      const body = JSON.stringify(map);
-      const path = base() + ':/' + enc(name) + '.json';
-      if (body.length > 3.5 * 1024 * 1024) {
-        const s = await call(path + ':/createUploadSession', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }) });
-        if (!s.ok) throw await fail(s, 'Không tạo được phiên tải lên');
-        const { uploadUrl } = await s.json();
-        const bytes = new TextEncoder().encode(body); const CH = 320 * 1024 * 10; let last = null;
-        for (let p = 0; p < bytes.length; p += CH) {
-          const part = bytes.slice(p, Math.min(p + CH, bytes.length));
-          const r = await f(uploadUrl, { method: 'PUT', headers: { 'Content-Range': 'bytes ' + p + '-' + (p + part.length - 1) + '/' + bytes.length }, body: part });
-          if (!r.ok && r.status !== 202) throw await fail(r, 'Lỗi tải lên ' + name);
-          if (r.status !== 202) last = await r.json();
-        }
-        return last && last.eTag;
+      await load();
+      const cur = bucket(name);
+      if ((cur ? cur.ver : null) !== (etag || null)) { stale = true; const e = new Error('bucket đã đổi'); e.status = 412; throw e; }
+      const writes = [], meta = [];
+      for (const id in map) {
+        const did = docIdOf(name, id), prev = cache.docs[did];
+        if (prev && stable(prev.e) === stable(map[id])) continue;
+        const json = JSON.stringify(map[id]);
+        if (json.length > 900000) throw new Error('Bản ghi "' + id + '" quá lớn (>900KB), không đồng bộ được. Hãy giảm kích thước ảnh.');
+        writes.push({ update: { name: root + '/ptx/' + did, fields: { b: { stringValue: name }, i: { stringValue: id }, d: { stringValue: json } } },
+          updateTransforms: [{ fieldPath: 'u', setToServerValue: 'REQUEST_TIME' }], currentDocument: prev ? { updateTime: prev.t } : { exists: false } });
+        meta.push({ did, b: name, i: id, e: map[id] });
       }
-      const headers = { 'Content-Type': 'application/json' };
-      let url = path + ':/content';
-      if (etag) headers['If-Match'] = etag; else url += '?@microsoft.graph.conflictBehavior=fail';
-      const res = await call(url, { method: 'PUT', headers, body });
-      if (!res.ok) throw await fail(res, 'Không ghi được ' + name);
-      return (await res.json()).eTag;
+      for (const did in cache.docs) { const d = cache.docs[did]; if (d.b === name && !(d.i in map)) { writes.push({ delete: root + '/ptx/' + did, currentDocument: { updateTime: d.t } }); meta.push({ did, del: true }); } }
+      for (let p = 0; p < writes.length; p += 200) {
+        let r;
+        try { r = await post(base + ':commit', { writes: writes.slice(p, p + 200) }); }
+        catch (e) { if (e.status === 412) stale = true; throw e; }
+        r.writeResults.forEach((w, k) => {
+          const m = meta[p + k];
+          if (m.del) delete cache.docs[m.did];
+          else cache.docs[m.did] = { b: m.b, i: m.i, t: w.updateTime, u: w.transformResults && w.transformResults[0] && w.transformResults[0].timestampValue, e: m.e };
+        });
+      }
+      await save();
+      const nb = bucket(name); return nb ? nb.ver : null;
     }
   };
 }
 
-const api = { stable, hash, strip, createEngine, createGraphRemote, GRAPH };
+const api = { stable, hash, strip, createEngine, createFirestoreRemote, docIdOf };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 root.PTXSyncCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
 
-/* ===== PTX · Đồng bộ OneDrive: đăng nhập Microsoft, nối vào dữ liệu app, giao diện ===== */
+/* ===== PTX · Đồng bộ đám mây (Firebase Firestore): đăng nhập, nối vào dữ liệu app, giao diện ===== */
 const PTXSync = (function () {
 'use strict';
 const Core = window.PTXSyncCore;
-const CFG_KEY = 'ptx_sync_cfg', TOK_KEY = 'ptx_sync_tok', PKCE_KEY = 'ptx_sync_pkce', LAST_KEY = 'ptx_sync_last';
-const SCOPE = 'Files.ReadWrite.All User.Read offline_access';
-const FOLDER = 'PTX-ChamCong';
+const CFG_KEY = 'ptx_fb_cfg', LAST_KEY = 'ptx_sync_last';
+const DEFAULT_FB = { apiKey: 'AIzaSyB2sN1CPCBZ1Fd7IB93_nrb_WY6HrmIT9A', projectId: 'chamcongvhieu' };
 const SKIP_CFG = ['backupHtmlBeforeUpdate', 'backupHtmlTime', 'pendingUpdate', 'pendingUpdateName', 'theme', 'caVersion'];
 const S = { cfg: null, busy: false, timer: null, kickT: null, last: null, err: '', blocked: [], allowMass: false, engine: null };
 
@@ -3296,58 +3321,50 @@ const KV = {
   async clear() { const d = await this.open(); return new Promise((res, rej) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').clear(); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
 };
 
-/* ---------- Đăng nhập Microsoft (OAuth code + PKCE, không cần thư viện) ---------- */
+/* ---------- Đăng nhập Firebase (email + mật khẩu đồng bộ) ---------- */
+const FB_ERR = {
+  EMAIL_NOT_FOUND: 'Email đồng bộ không tồn tại (tạo ở Firebase → Authentication → Users).',
+  INVALID_PASSWORD: 'Sai mật khẩu đồng bộ.', INVALID_LOGIN_CREDENTIALS: 'Sai email hoặc mật khẩu đồng bộ.',
+  OPERATION_NOT_ALLOWED: 'Chưa bật đăng nhập Email/Password trong Firebase → Authentication → Sign-in method.',
+  TOO_MANY_ATTEMPTS_TRY_LATER: 'Đăng nhập sai quá nhiều lần, thử lại sau ít phút.', USER_DISABLED: 'Tài khoản đồng bộ đã bị vô hiệu hóa.',
+  API_KEY_INVALID: 'apiKey không đúng.', 'API key not valid. Please pass a valid API key.': 'apiKey không đúng.'
+};
 const Auth = {
-  redirectUri() { return (location.origin + location.pathname).replace(/index\.html$/, ''); },
-  authority() { return 'https://login.microsoftonline.com/' + ((S.cfg && S.cfg.tenant) || 'common') + '/oauth2/v2.0'; },
-  async start() {
-    const verifier = rnd(48), state = rnd(16);
-    const ch = b64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-    ls.set(PKCE_KEY, { verifier, state, t: Date.now() });
-    const q = new URLSearchParams({ client_id: S.cfg.clientId, response_type: 'code', redirect_uri: this.redirectUri(), response_mode: 'query',
-      scope: SCOPE, state, code_challenge: ch, code_challenge_method: 'S256', prompt: 'select_account' });
-    location.assign(this.authority() + '/authorize?' + q);
-  },
-  async finish() {
-    const p = new URLSearchParams(location.search);
-    if (!p.get('code') && !p.get('error')) return null;
-    const pk = ls.get(PKCE_KEY);
-    const clean = () => history.replaceState(null, '', this.redirectUri() + location.hash);
-    if (p.get('error')) { const m = p.get('error_description') || p.get('error'); clean(); ls.del(PKCE_KEY); throw new Error('Đăng nhập Microsoft thất bại: ' + m); }
-    if (!pk || pk.state !== p.get('state') || !S.cfg) { return null; }          // không phải của app này
-    const code = p.get('code'); clean(); ls.del(PKCE_KEY);
-    await this.token_request({ grant_type: 'authorization_code', code, redirect_uri: this.redirectUri(), code_verifier: pk.verifier });
-    return true;
-  },
-  async token_request(params) {
-    const body = new URLSearchParams(Object.assign({ client_id: S.cfg.clientId, scope: SCOPE }, params));
-    const res = await fetch(this.authority() + '/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+  tok: null, exp: 0,
+  async signIn(c) {
+    const res = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + encodeURIComponent(c.apiKey), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: c.email, password: c.password, returnSecureToken: true }) });
     const j = await res.json().catch(() => ({}));
-    if (!res.ok) { const e = new Error(j.error_description || j.error || 'Lỗi token'); e.needLogin = true; throw e; }
-    ls.set(TOK_KEY, { access: j.access_token, refresh: j.refresh_token || (ls.get(TOK_KEY) || {}).refresh, exp: Date.now() + (j.expires_in - 60) * 1000 });
+    if (!res.ok) {
+      const m = (j.error && j.error.message) || ('HTTP ' + res.status), key = String(m).split(' ')[0];
+      const e = new Error(FB_ERR[key] || FB_ERR[m] || ('Đăng nhập Firebase thất bại: ' + m)); e.needLogin = true; throw e;
+    }
+    this.tok = j.idToken; this.exp = Date.now() + (parseInt(j.expiresIn, 10) - 120) * 1000; return j;
   },
   async token() {
-    const t = ls.get(TOK_KEY);
-    if (!t) { const e = new Error('Chưa đăng nhập Microsoft'); e.needLogin = true; throw e; }
-    if (t.exp > Date.now()) return t.access;
-    if (!t.refresh) { const e = new Error('Hết phiên đăng nhập Microsoft'); e.needLogin = true; throw e; }
-    await this.token_request({ grant_type: 'refresh_token', refresh_token: t.refresh });
-    return ls.get(TOK_KEY).access;
+    if (!S.cfg) { const e = new Error('Chưa kết nối'); e.needLogin = true; throw e; }
+    if (this.tok && this.exp > Date.now()) return this.tok;
+    await this.signIn(S.cfg); return this.tok;
   },
-  signedIn() { return !!ls.get(TOK_KEY); }
+  reset() { this.tok = null; this.exp = 0; }
 };
 
 /* ---------- Mã kết nối (chia sẻ cho máy khác) ---------- */
-function makeCode(c) { return btoa(unescape(encodeURIComponent(JSON.stringify({ v: 1, c: c.clientId, t: c.tenant || 'common', d: c.driveId, i: c.itemId })))); }
-function parseInput(s) {
-  s = (s || '').trim();
-  if (!s) throw new Error('Chưa nhập gì');
-  if (/^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(s)) return { clientId: s.toLowerCase(), tenant: 'common' };
-  try {
-    const j = JSON.parse(decodeURIComponent(escape(atob(s))));
-    if (j.c && j.d && j.i) return { clientId: j.c, tenant: j.t || 'common', driveId: j.d, itemId: j.i };
-  } catch (e) {}
-  throw new Error('Không nhận ra. Dán Client ID (dạng xxxxxxxx-xxxx-...) hoặc Mã kết nối do admin cung cấp.');
+function makeCode(c) { return btoa(unescape(encodeURIComponent(JSON.stringify({ v: 2, k: c.apiKey, p: c.projectId, e: c.email, w: c.password })))); }
+function parseInput(text, email, pw) {
+  text = (text || '').trim(); email = (email || '').trim(); pw = pw || '';
+  let cfg = null;
+  if (text) {
+    try { const j = JSON.parse(decodeURIComponent(escape(atob(text)))); if (j.k && j.p) cfg = { apiKey: j.k, projectId: j.p, email: j.e, password: j.w }; } catch (e) {}
+    if (!cfg) {
+      const k = /apiKey\s*[:=]\s*["']([^"']+)["']/.exec(text), p = /projectId\s*[:=]\s*["']([^"']+)["']/.exec(text);
+      if (k && p) cfg = { apiKey: k[1], projectId: p[1] };
+    }
+    if (!cfg) throw new Error('Không nhận ra. Dán đoạn firebaseConfig hoặc Mã kết nối do admin cung cấp (hoặc để trống để dùng cấu hình có sẵn).');
+  } else cfg = Object.assign({}, S.cfg && S.cfg.apiKey ? { apiKey: S.cfg.apiKey, projectId: S.cfg.projectId } : DEFAULT_FB);
+  if (email) cfg.email = email; if (pw) cfg.password = pw;
+  if (!cfg.email || !cfg.password) throw new Error('Nhập email và mật khẩu đồng bộ.');
+  return cfg;
 }
 
 /* ---------- Nối vào dữ liệu của app ---------- */
@@ -3426,22 +3443,7 @@ const Adapter = {
 /* ---------- Chạy đồng bộ ---------- */
 function loadCfg() { S.cfg = ls.get(CFG_KEY); return S.cfg; }
 function saveCfg() { ls.set(CFG_KEY, S.cfg); }
-const connected = () => !!(S.cfg && S.cfg.clientId && S.cfg.driveId && S.cfg.itemId && Auth.signedIn());
-
-async function ensureFolder() {
-  const c = S.cfg;
-  if (c.driveId && c.itemId) return;
-  const tok = await Auth.token(), H = { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' };
-  let r = await fetch(Core.GRAPH + '/me/drive/root:/' + FOLDER + '?$select=id,parentReference', { headers: H });
-  if (r.status === 404) {
-    r = await fetch(Core.GRAPH + '/me/drive/root/children', { method: 'POST', headers: H,
-      body: JSON.stringify({ name: FOLDER, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }) });
-  }
-  if (!r.ok) throw new Error('Không tạo/đọc được thư mục ' + FOLDER + ' trên OneDrive (' + r.status + ')');
-  const j = await r.json();
-  c.itemId = j.id; c.driveId = (j.parentReference && j.parentReference.driveId) || (await (await fetch(Core.GRAPH + '/me/drive?$select=id', { headers: H })).json()).id;
-  saveCfg();
-}
+const connected = () => !!(S.cfg && S.cfg.apiKey && S.cfg.projectId && S.cfg.email && S.cfg.password);
 
 function refreshUI(applied) {
   try {
@@ -3459,17 +3461,15 @@ async function syncNow(opts) {
   if (S.busy || !connected() || !navigator.onLine) return;
   S.busy = true; S.err = ''; paint();
   try {
-    await ensureFolder();
     if (!S.engine) S.engine = Core.createEngine({ adapter: Adapter, kv: KV,
-      remote: Core.createGraphRemote({ fetch: (u, i) => fetch(u, i), token: () => Auth.token(), driveId: S.cfg.driveId, itemId: S.cfg.itemId }) });
+      remote: Core.createFirestoreRemote({ fetch: (u, i) => fetch(u, i), token: () => Auth.token(), projectId: S.cfg.projectId, kv: KV }) });
     const rep = await S.engine.cycle(Object.assign({ allowMass: S.allowMass }, opts || {}));
     S.allowMass = false; S.blocked = rep.blocked;
     S.last = Date.now(); ls.set(LAST_KEY, { t: S.last, rep: { pushed: rep.pushed, pulled: rep.pulled, removed: rep.removed } });
-    if (rep.applied.size) { refreshUI(rep.applied); if (typeof Toast !== 'undefined' && (rep.pulled || rep.removed)) Toast.info('☁️ Đã nhận dữ liệu mới từ OneDrive'); }
+    if (rep.applied.size) { refreshUI(rep.applied); if (typeof Toast !== 'undefined' && (rep.pulled || rep.removed)) Toast.info('☁️ Đã nhận dữ liệu mới từ máy khác'); }
   } catch (e) {
     console.warn('sync', e);
-    S.err = e.needLogin ? 'Cần đăng nhập lại Microsoft' : (e.message || String(e));
-    if (e.needLogin) ls.del(TOK_KEY);
+    S.err = e.message || String(e); if (e.needLogin) Auth.reset();
   } finally { S.busy = false; paint(); }
 }
 const kick = () => { clearTimeout(S.kickT); S.kickT = setTimeout(() => syncNow(), 2500); };
@@ -3478,7 +3478,7 @@ const kick = () => { clearTimeout(S.kickT); S.kickT = setTimeout(() => syncNow()
 function ago(t) { if (!t) return 'chưa lần nào'; const s = Math.round((Date.now() - t) / 1000); return s < 60 ? s + ' giây trước' : s < 3600 ? Math.round(s / 60) + ' phút trước' : new Date(t).toLocaleString('vi-VN'); }
 function paint() {
   const st = !S.cfg ? 'off' : !connected() ? 'login' : S.busy ? 'busy' : S.err ? 'err' : 'ok';
-  const txt = { off: 'Chưa kết nối OneDrive', login: 'Cần đăng nhập Microsoft', busy: 'Đang đồng bộ...', err: 'Lỗi đồng bộ', ok: 'Đã đồng bộ ' + ago(S.last) }[st];
+  const txt = { off: 'Chưa kết nối đồng bộ', login: 'Cần đăng nhập đồng bộ', busy: 'Đang đồng bộ...', err: 'Lỗi đồng bộ', ok: 'Đã đồng bộ ' + ago(S.last) }[st];
   const color = { off: '#64748b', login: '#b45309', busy: '#0369a1', err: '#b91c1c', ok: '#15803d' }[st];
   const chip = document.getElementById('syncChip');
   if (chip) { chip.textContent = '☁️ ' + (st === 'ok' ? 'Đã đồng bộ' : st === 'busy' ? 'Đang đồng bộ' : st === 'off' ? 'Offline' : 'Cần chú ý'); chip.style.color = color; chip.title = txt + (S.err ? ': ' + S.err : ''); }
@@ -3487,7 +3487,7 @@ function paint() {
   const box = document.getElementById('syncPanel');
   if (box) {
     const lastRep = (ls.get(LAST_KEY) || {}).rep;
-    const code = S.cfg && S.cfg.driveId ? makeCode(S.cfg) : '';
+    const code = S.cfg && S.cfg.apiKey ? makeCode(S.cfg) : '';
     box.innerHTML =
       '<div style="font-weight:700;color:' + color + ';margin-bottom:6px;">' + txt + '</div>' +
       (S.err ? '<div style="color:#b91c1c;font-size:12.5px;margin-bottom:6px;">⚠️ ' + U.esc(S.err) + '</div>' : '') +
@@ -3496,10 +3496,10 @@ function paint() {
       (lastRep ? '<div style="font-size:12px;color:#64748b;margin-bottom:8px;">Lần gần nhất: gửi ' + lastRep.pushed + ' · nhận ' + lastRep.pulled + ' · xóa ' + lastRep.removed + ' bản ghi</div>' : '') +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
       (S.cfg ? '<button class="btn-primary" style="width:auto;padding:9px 14px;font-size:13px;" onclick="PTXSync.syncNow()">🔄 Đồng bộ ngay</button>' : '') +
-      '<button class="btn-primary" style="width:auto;padding:9px 14px;font-size:13px;" onclick="PTXSync.openConnect()">' + (S.cfg ? '🔑 Đăng nhập lại / đổi kết nối' : '☁️ Kết nối OneDrive') + '</button>' +
+      '<button class="btn-primary" style="width:auto;padding:9px 14px;font-size:13px;" onclick="PTXSync.openConnect()">' + (S.cfg ? '🔑 Đổi kết nối / đăng nhập lại' : '☁️ Kết nối đồng bộ') + '</button>' +
       (S.cfg ? '<button class="btn-ghost" style="width:auto;padding:9px 14px;font-size:13px;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;" onclick="PTXSync.disconnect()">⛔ Ngắt kết nối</button>' : '') +
       '</div>' +
-      (code ? '<div style="margin-top:12px;font-size:12.5px;"><b>Mã kết nối</b> (dán vào máy khác ở màn hình đăng nhập, mục ☁️ Kết nối OneDrive):' +
+      (code ? '<div style="margin-top:12px;font-size:12.5px;"><b>Mã kết nối</b> (chứa mật khẩu đồng bộ, chỉ gửi cho người tin cậy; dán ở máy khác: màn hình đăng nhập → ☁️ Kết nối đồng bộ):' +
         '<textarea readonly rows="3" style="width:100%;margin-top:4px;font-size:11px;" onclick="this.select()">' + code + '</textarea>' +
         '<button class="btn-ghost" style="width:auto;padding:6px 12px;font-size:12px;margin-top:4px;" onclick="PTXSync.copyCode()">📋 Sao chép mã</button></div>' : '');
   }
@@ -3518,11 +3518,10 @@ function closeModal() { const m = document.getElementById('syncModal'); if (m) m
 const api = {
   async init() {
     loadCfg();
-    try { if (S.cfg && await Auth.finish()) { await ensureFolder(); if (typeof Toast !== 'undefined') Toast.success('☁️ Đã đăng nhập Microsoft!'); } }
-    catch (e) { S.err = e.message; }
+    // Firebase dùng email/mật khẩu nên không cần xử lý chuyển hướng đăng nhập
     const l = ls.get(LAST_KEY); if (l) S.last = l.t;
     paint();
-    clearInterval(S.timer); S.timer = setInterval(() => { if (!document.hidden) syncNow(); else paint(); }, 20000);
+    clearInterval(S.timer); S.timer = setInterval(() => { if (!document.hidden) syncNow(); else paint(); }, 45000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
     window.addEventListener('online', () => syncNow());
     for (const fn of ['_put', '_delete', '_clear']) { const o = DB[fn]; DB[fn] = function () { kick(); return o.apply(this, arguments); }; }
@@ -3533,34 +3532,39 @@ const api = {
   confirmMass() { S.allowMass = true; syncNow(); },
   paint,
   openConnect() {
-    const has = !!S.cfg;
-    modal('<h3 style="margin:0 0 10px;">☁️ Kết nối OneDrive</h3>' +
-      '<div style="font-size:13px;line-height:1.6;margin-bottom:10px;">' +
-      '• <b>Máy của admin (lần đầu):</b> dán <b>Client ID</b> của ứng dụng đã đăng ký trên Microsoft Entra.<br>' +
-      '• <b>Máy khác:</b> dán <b>Mã kết nối</b> do admin gửi (xem ở Cài đặt → Đồng bộ OneDrive).<br>' +
-      'Sau đó bấm Đăng nhập Microsoft.</div>' +
-      '<textarea id="syncInput" rows="4" style="width:100%;font-size:12px;" placeholder="Client ID hoặc Mã kết nối">' + (has ? makeCode(S.cfg) || U.esc(S.cfg.clientId) : '') + '</textarea>' +
+    const c = S.cfg || {};
+    modal('<h3 style="margin:0 0 10px;">☁️ Kết nối đồng bộ dữ liệu</h3>' +
+      '<div style="font-size:13px;line-height:1.6;margin-bottom:10px;">Nhập <b>email</b> và <b>mật khẩu đồng bộ</b> (tài khoản chung do admin tạo trong Firebase). ' +
+      'Máy khác có thể dán thẳng <b>Mã kết nối</b> do admin gửi (xem ở Cài đặt → Đồng bộ).</div>' +
+      '<label style="font-size:12.5px;">Email đồng bộ</label><input id="syncEmail" type="email" autocomplete="off" value="' + U.esc(c.email || '') + '" style="width:100%;">' +
+      '<label style="font-size:12.5px;">Mật khẩu đồng bộ</label><input id="syncPw" type="password" autocomplete="off" value="' + U.esc(c.password || '') + '" style="width:100%;">' +
+      '<label style="font-size:12.5px;">Mã kết nối hoặc firebaseConfig (không bắt buộc)</label>' +
+      '<textarea id="syncInput" rows="3" style="width:100%;font-size:12px;" placeholder="Để trống = dùng cấu hình Firebase có sẵn trong app"></textarea>' +
       '<div id="syncModalErr" style="color:#b91c1c;font-size:12.5px;min-height:18px;margin-top:4px;"></div>' +
       '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">' +
       '<button class="btn-ghost" style="width:auto;padding:9px 14px;font-size:13px;background:#f1f5f9;color:#475569;border:1px solid var(--border-color);" onclick="PTXSync.closeModal()">Hủy</button>' +
-      '<button class="btn-primary" style="width:auto;padding:9px 16px;font-size:13px;" onclick="PTXSync.doConnect()">Đăng nhập Microsoft</button></div>');
+      '<button id="syncGo" class="btn-primary" style="width:auto;padding:9px 16px;font-size:13px;" onclick="PTXSync.doConnect()">Kết nối</button></div>');
   },
   async doConnect() {
+    const err = document.getElementById('syncModalErr'), btn = document.getElementById('syncGo');
     try {
-      const p = parseInput(document.getElementById('syncInput').value);
-      const same = S.cfg && S.cfg.clientId === p.clientId && (!p.driveId || S.cfg.driveId === p.driveId);
+      const cfg = parseInput(document.getElementById('syncInput').value, document.getElementById('syncEmail').value, document.getElementById('syncPw').value);
+      btn.disabled = true; err.style.color = '#0369a1'; err.textContent = 'Đang kiểm tra đăng nhập...';
+      Auth.reset(); await Auth.signIn(cfg);
+      const same = S.cfg && S.cfg.projectId === cfg.projectId;
       if (!same) { await KV.clear(); S.engine = null; }
-      S.cfg = Object.assign({}, same ? S.cfg : {}, p); saveCfg(); ls.del(TOK_KEY);
-      await Auth.start();
-    } catch (e) { const el = document.getElementById('syncModalErr'); if (el) el.textContent = e.message; }
+      S.cfg = cfg; saveCfg(); S.err = ''; closeModal(); paint();
+      if (typeof Toast !== 'undefined') Toast.success('☁️ Đã kết nối. Đang đồng bộ...');
+      syncNow();
+    } catch (e) { if (err) { err.style.color = '#b91c1c'; err.textContent = e.message; } if (btn) btn.disabled = false; }
   },
   closeModal,
   copyCode() { const t = makeCode(S.cfg); (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => Toast.success('📋 Đã sao chép mã'), () => { const ta = document.querySelector('#syncPanel textarea'); if (ta) { ta.select(); document.execCommand('copy'); } }); },
   async disconnect() {
-    if (!confirm('Ngắt kết nối OneDrive trên máy này?\nDữ liệu trên máy và trên OneDrive đều được giữ nguyên.')) return;
-    ls.del(CFG_KEY); ls.del(TOK_KEY); ls.del(LAST_KEY); await KV.clear(); S.cfg = null; S.engine = null; S.err = ''; S.last = null; paint();
+    if (!confirm('Ngắt kết nối đồng bộ trên máy này?\nDữ liệu trên máy và trên đám mây đều được giữ nguyên.')) return;
+    Auth.reset(); ls.del(CFG_KEY); ls.del(LAST_KEY); await KV.clear(); S.cfg = null; S.engine = null; S.err = ''; S.last = null; paint();
   },
-  state: S, Auth, Adapter, parseInput, makeCode
+  state: S, Auth, Adapter, parseInput, makeCode, DEFAULT_FB
 };
 return api;
 })();
