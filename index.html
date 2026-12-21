@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>PTXGROUP VN - Chấm Công</title>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#0f6b63">
@@ -369,6 +369,40 @@ html[data-theme="dark"] [style*="color:#6b21a8"],html[data-theme="dark"] [style*
 html[data-theme="dark"] #khungNgayPhepNhanVien{background:#2a1f3d!important;color:#e9d5ff!important;border-color:#5b3d91!important;}
 html[data-theme="dark"] #txtNewPhongBanName{background:#0e1513!important;color:#f1f7f5!important;}
 html[data-theme="dark"] #khungNgayPhepNhanVien b{color:#fff;}
+
+/* ═══ TỐI ƯU ĐIỆN THOẠI ═══ */
+@media (max-width:700px){
+  html{-webkit-text-size-adjust:100%;}
+  body{padding:8px 8px calc(78px + env(safe-area-inset-bottom)) 8px;}
+  .nav-tabs{position:static!important;flex-direction:row!important;flex-wrap:wrap;align-items:center!important;justify-content:space-between!important;gap:6px 8px!important;padding:8px 10px!important;text-align:left!important;margin-bottom:10px;}
+  .nav-tabs .brand-header{gap:8px;}
+  .nav-tabs .brand-name{font-size:15px!important;}
+  .nav-tabs>div:last-child{flex-wrap:nowrap!important;justify-content:space-between!important;gap:6px!important;width:100%;min-width:0;}
+  .user-info-text{padding:6px 10px!important;font-size:12px!important;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .nav-tabs .btn-logout-top{flex-shrink:0;}
+  .theme-toggle-btn{width:38px;height:38px;padding:0;flex-shrink:0;}
+  .btn-logout-top{padding:8px 10px!important;font-size:12px!important;white-space:nowrap;}
+  #syncChip{font-size:11px!important;}
+  .tab-group{position:fixed!important;left:0;right:0;bottom:0;z-index:900;display:grid!important;grid-auto-flow:column;grid-auto-columns:1fr;gap:2px;
+    padding:6px 6px calc(6px + env(safe-area-inset-bottom))!important;border-radius:0!important;background:#fff!important;border-top:1px solid var(--border-color);box-shadow:0 -4px 16px rgba(0,0,0,.08);}
+  .tab-btn{display:flex!important;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:7px 2px!important;font-size:11px!important;line-height:1.2;border-radius:10px!important;min-height:50px;white-space:nowrap;}
+  .tab-btn svg{width:22px!important;height:22px!important;margin:0!important;}
+  [data-theme="dark"] .tab-group{background:#141d1b!important;border-top-color:#243230;}
+  .toast-container{top:auto!important;bottom:calc(84px + env(safe-area-inset-bottom))!important;left:10px!important;right:10px!important;max-width:none!important;}
+  .card{padding:14px!important;}
+  h3{font-size:15px;}
+  input,select,textarea{font-size:16px!important;}
+  button{min-height:40px;}
+  .scroll-table-wrapper{max-height:60vh;-webkit-overflow-scrolling:touch;}
+  table{font-size:12.5px;}
+  th,td{padding:8px 8px!important;}
+  .search-filter-box>*{width:100%!important;}
+  .modal{max-width:calc(100vw - 20px)!important;padding:16px!important;max-height:88vh;}
+  iframe{min-height:calc(100vh - 160px);}
+}
+@media (max-width:700px) and (orientation:landscape){
+  .tab-btn{flex-direction:row;min-height:40px;font-size:12px!important;}
+}
 </style>
 </head>
 <body>
@@ -2902,6 +2936,7 @@ const Embeds = {
 body{font-family:'Be Vietnam Pro','Inter',system-ui,sans-serif!important;background:#e8ece8!important;background-image:none!important;}
 body.dark-theme{background:#0e1513!important;--bg-color:#0e1513!important;--card-solid:#141d1b!important;--card-bg:#141d1b!important;--border-color:#243230!important;}
 header,.btn-update,.btn-theme,.btn-backup,.btn-restore,#importFile{display:none!important;}
+@media (max-width:700px){body{padding:8px!important;}input,select,textarea{font-size:16px!important;}.table-wrapper,.report-table-wrapper{overflow-x:auto!important;-webkit-overflow-scrolling:touch;}.modal,.modal-content{max-width:96vw!important;}}
 html[data-theme="dark"]{--primary:#2dd4bf!important;--primary-dark:#14b8a6!important;--primary-light:#18322e!important;--primary-soft:#162824!important;--success:#34d399!important;--success-bg:#10352b!important;--warning:#fbbf24!important;--warning-bg:#3a2c0e!important;--danger:#f87171!important;--danger-bg:#3b1a1d!important;--paused:#b4c6c2!important;--paused-bg:#243230!important;--bg:#0e1513!important;--surface:#141d1b!important;--surface-soft:#18231f!important;--border:#2a3a37!important;--border-strong:#3a4f4b!important;--text:#f1f7f5!important;--text-secondary:#c4d3cf!important;--text-muted:#9fb3ae!important;--bg-color:#0e1513!important;--card-solid:#141d1b!important;--border-color:#2a3a37!important;color-scheme:dark;}
 html[data-theme="dark"] body{background:#0e1513!important;color:#f1f7f5!important;}
 html[data-theme="dark"] input,html[data-theme="dark"] select,html[data-theme="dark"] textarea{background:#0e1513!important;color:#f1f7f5!important;border-color:#2f423f!important;}
